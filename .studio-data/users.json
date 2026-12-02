@@ -1,0 +1,16 @@
+[
+  {
+    "id": "usr-6d6efa90-7215-4c3e-a836-1674ecedf6cd",
+    "username": "isleem",
+    "displayName": "Isleem",
+    "country": "Spain",
+    "passwordSalt": "448bebbcfeabfe8df8a64b9790beea4c",
+    "passwordHash": "5b50f66199189c99b3203455ff313af75c36d12afffa7cf9ab08bb802006b71b",
+    "avatarFileName": "usr-6d6efa90-7215-4c3e-a836-1674ecedf6cd-1795910454498.jpg",
+    "isVip": true,
+    "videosSubmitted": 0,
+    "bookingsCount": 0,
+    "messagesCount": 0,
+    "createdAt": 1795910445355
+  }
+]
