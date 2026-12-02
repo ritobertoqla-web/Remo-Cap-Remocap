@@ -10,8 +10,8 @@ interface NavbarProps {
 export function Navbar({ t, activeView, onSelectView }: NavbarProps) {
   const navItems: Array<{ view: StudioView; label: string; accent?: boolean }> = [
     { view: 'home', label: t.navHome },
+    { view: 'topaz-studio', label: t.navTopazStudio, accent: true },
     { view: 'ai-upscale', label: t.navAiUpscale, accent: true },
-    { view: 'ai-edit', label: t.navAiEdit, accent: true },
     { view: 'submit', label: t.navSubmit },
     { view: 'results', label: t.navTrack },
   ];

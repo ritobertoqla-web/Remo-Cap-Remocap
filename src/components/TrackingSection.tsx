@@ -435,7 +435,7 @@ export function TrackingSection({
                     <div className="flex items-start justify-between gap-3">
                       <div className="min-w-0 space-y-1">
                         <div className="font-mono text-[11px] text-amber-400">
-                          {aj.type === 'football_edit' ? 'AI Football Edit' : 'AI Quality Upscale'} ·{' '}
+                          {aj.type === 'topaz_studio' ? 'Topaz Video AI Studio' : 'AI Quality Upscale'} ·{' '}
                           {new Date(aj.createdAt).toLocaleString()}
                         </div>
                         <div className="truncate font-semibold text-sm text-zinc-100">

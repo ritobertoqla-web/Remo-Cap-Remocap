@@ -225,6 +225,13 @@ test('lossless chunk offset validation, completeness verification, and retry sta
     buildShareableAppUrl('https://topazedent.app', 'studio'),
     'https://topazedent.app/studio',
   );
+  assert.equal(
+    buildShareableAppUrl(
+      'https://ais-dev-fswhahz72alpdj7rvgpcq6-865021521438.europe-west2.run.app',
+      '/',
+    ),
+    'https://ais-pre-fswhahz72alpdj7rvgpcq6-865021521438.europe-west2.run.app/',
+  );
   assert.equal(buildShareableAppUrl('javascript:alert(1)'), '');
 });
 
@@ -271,9 +278,11 @@ import {
 } from './studioRules';
 
 test('parseStudioViewFromHash routes dedicated feature hashes and safe defaults', () => {
+  assert.equal(parseStudioViewFromHash('#topaz-studio'), 'topaz-studio');
+  assert.equal(parseStudioViewFromHash('#topaz'), 'topaz-studio');
   assert.equal(parseStudioViewFromHash('#ai-upscale'), 'ai-upscale');
-  assert.equal(parseStudioViewFromHash('#ai-edit'), 'ai-edit');
-  assert.equal(parseStudioViewFromHash('#football-edit'), 'ai-edit');
+  assert.equal(parseStudioViewFromHash('#ai-edit'), 'home');
+  assert.equal(parseStudioViewFromHash('#aep-converter'), 'home');
   assert.equal(parseStudioViewFromHash('#submit'), 'submit');
   assert.equal(parseStudioViewFromHash('#submit-video'), 'submit');
   assert.equal(parseStudioViewFromHash('#results'), 'results');
@@ -283,8 +292,6 @@ test('parseStudioViewFromHash routes dedicated feature hashes and safe defaults'
   assert.equal(parseStudioViewFromHash('#chat'), 'chat');
   assert.equal(parseStudioViewFromHash('#public-chat'), 'public-chat');
   assert.equal(parseStudioViewFromHash('#global-chat'), 'public-chat');
-  assert.equal(parseStudioViewFromHash('#aep-converter'), 'aep-converter');
-  assert.equal(parseStudioViewFromHash('#aep'), 'aep-converter');
   assert.equal(parseStudioViewFromHash('#app'), 'app');
   assert.equal(parseStudioViewFromHash('#vault'), 'home');
   assert.equal(parseStudioViewFromHash(''), 'home');

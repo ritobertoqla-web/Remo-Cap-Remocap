@@ -2,21 +2,18 @@ import { useCallback, useEffect, useState } from 'react';
 import {
   ArrowRight,
   CalendarClock,
-  Clapperboard,
   Crown,
   Download,
   Film,
-  FolderArchive,
   Lock,
   MessageSquare,
+  Sliders,
   Sparkles,
   Upload,
   Users,
 } from 'lucide-react';
 import { AccountModal } from './components/AccountModal';
 import { AdminVaultModal } from './components/AdminVaultModal';
-import { AepConverterSection } from './components/AepConverterSection';
-import { AiFootballEditSection } from './components/AiFootballEditSection';
 import { AiUpscaleSection } from './components/AiUpscaleSection';
 import { AppDownloadSection } from './components/AppDownloadSection';
 import { BookingSection } from './components/BookingSection';
@@ -29,11 +26,11 @@ import { PublicChatSection } from './components/PublicChatSection';
 import { ShowcaseSpecsSection } from './components/ShowcaseSpecsSection';
 import { StudioUtilityBar } from './components/StudioUtilityBar';
 import { ThemeDecorModal } from './components/ThemeDecorModal';
+import { TopazStudioSection } from './components/TopazStudioSection';
 import { TrackingSection } from './components/TrackingSection';
 import { UploadSection } from './components/UploadSection';
 import { WorkspaceTabsBar } from './components/WorkspaceTabsBar';
 import type {
-  AePropertySnapshot,
   IntakeWindowStatus,
   StudioThemeConfig,
   StudioView,
@@ -88,11 +85,6 @@ export default function App() {
 
   const [vips, setVips] = useState<UserProfilePublic[]>([]);
   const [leaderboard, setLeaderboard] = useState<UserProfilePublic[]>([]);
-  const [pendingAepSnapshot, setPendingAepSnapshot] = useState<{
-    snapshot: AePropertySnapshot;
-    fileName: string;
-    seq: number;
-  } | null>(null);
 
   const t = getTranslations(lang);
 
@@ -236,22 +228,16 @@ export default function App() {
     icon: typeof Upload;
   }> = [
     {
+      view: 'topaz-studio',
+      title: t.navTopazStudio,
+      subtitle: t.topazSubtitle,
+      icon: Sliders,
+    },
+    {
       view: 'ai-upscale',
       title: t.navAiUpscale,
       subtitle: t.aiUpscaleSubtitle,
       icon: Sparkles,
-    },
-    {
-      view: 'ai-edit',
-      title: t.navAiEdit,
-      subtitle: t.aiEditSubtitle,
-      icon: Clapperboard,
-    },
-    {
-      view: 'aep-converter',
-      title: t.navAepConverter,
-      subtitle: t.aepConverterSubtitle,
-      icon: FolderArchive,
     },
     {
       view: 'submit',
@@ -365,30 +351,17 @@ export default function App() {
               </div>
             </section>
           </>
+        ) : activeView === 'topaz-studio' ? (
+          <TopazStudioSection
+            t={t}
+            userToken={userToken}
+            currentUser={currentUser}
+          />
         ) : activeView === 'ai-upscale' ? (
           <AiUpscaleSection
             t={t}
             userToken={userToken}
             currentUser={currentUser}
-          />
-        ) : activeView === 'ai-edit' ? (
-          <AiFootballEditSection
-            t={t}
-            userToken={userToken}
-            currentUser={currentUser}
-            pendingSnapshot={pendingAepSnapshot}
-          />
-        ) : activeView === 'aep-converter' ? (
-          <AepConverterSection
-            t={t}
-            onSendSnapshotToEdit={(snapshot, fileName) => {
-              setPendingAepSnapshot((prev) => ({
-                snapshot,
-                fileName,
-                seq: (prev?.seq ?? 0) + 1,
-              }));
-              selectView('ai-edit');
-            }}
           />
         ) : activeView === 'submit' ? (
           <UploadSection

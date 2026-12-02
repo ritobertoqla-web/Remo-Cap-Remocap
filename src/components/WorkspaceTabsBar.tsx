@@ -1,12 +1,11 @@
 import {
   CalendarClock,
-  Clapperboard,
   Crown,
   Download,
   Film,
-  FolderArchive,
   Home,
   MessageSquare,
+  Sliders,
   Sparkles,
   Upload,
   Users,
@@ -31,9 +30,8 @@ export function WorkspaceTabsBar({
     icon: typeof Home;
   }> = [
     { id: 'home', label: t.navHome, icon: Home },
+    { id: 'topaz-studio', label: t.navTopazStudio, icon: Sliders },
     { id: 'ai-upscale', label: t.navAiUpscale, icon: Sparkles },
-    { id: 'ai-edit', label: t.navAiEdit, icon: Clapperboard },
-    { id: 'aep-converter', label: t.navAepConverter, icon: FolderArchive },
     { id: 'submit', label: t.navSubmit, icon: Upload },
     { id: 'results', label: t.navTrack, icon: Film },
     { id: 'reserve', label: t.navReserve, icon: CalendarClock },

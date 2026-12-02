@@ -3,39 +3,23 @@ import fs from 'node:fs';
 import { promisify } from 'node:util';
 import { GoogleGenAI, ThinkingLevel, Type, type Part } from '@google/genai';
 import type {
-  AePropertySnapshot,
-  AeUnsupportedPropertyWarning,
-  AiEditAspect,
-  AiEditSegment,
-  AiEditStyle,
-  AiFootballEditPlan,
   AiMediaMeta,
   AiUpscaleAnalysis,
   AiUpscaleTarget,
-  ClipDebugLog,
-  ExportQualitySettings,
-  ManualClipCut,
-  SuggestedCutPoint,
-  SyncedBeatClip,
-  VisualShotRange,
+  TopazRenderReport,
+  TopazSettingsConfig,
 } from '../src/types/studio';
 import {
-  AE_BUILTIN_SNAPSHOT_PRESETS,
-  applySnapshotAtTime,
-  parseAePropertySnapshot,
-  syncClipsToAudioBeats,
-} from '../src/utils/aeSnapshotEngine';
-import {
-  assignDistinctShotSegments,
-  buildFootballEditFilterComplex,
   buildUpscaleFilterGraph,
-  buildVisualShotsFromCutTimes,
   clampAiSharpenPercent,
   computeRealtimeSharpenKernel,
-  resolveAspectDimensions,
-  sanitizeAiEditPlan,
 } from '../src/utils/aiStudioRules';
 import { detectQualityLabel } from '../src/utils/studioRules';
+import {
+  buildTopazFfmpegPlan,
+  sanitizeTopazSettings,
+} from '../src/utils/topazEngine';
+import { restoreVideoFacesWithTopazEncoder } from './neuralFaceRestorer';
 
 const execFileAsync = promisify(execFile);
 
@@ -419,55 +403,6 @@ async function runFfmpegWithProgress(
   });
 }
 
-/**
- * Inspects actual video frames via FFmpeg `select=gt(scene,...)` + `showinfo`
- * to detect real camera shot cuts so edits separate distinct visual shots instead
- * of overlapping or repeating the same scene.
- */
-export async function detectVideoShotBoundaries(
-  inputVideoPath: string,
-  videoDurationSec: number,
-): Promise<VisualShotRange[]> {
-  const probeSceneCuts = async (threshold: number): Promise<number[]> => {
-    try {
-      const { stderr } = await execFileAsync(
-        'ffmpeg',
-        [
-          '-v',
-          'info',
-          '-i',
-          inputVideoPath,
-          '-vf',
-          `fps=12,scale=320:-2,select='gt(scene,${threshold})',showinfo`,
-          '-f',
-          'null',
-          '-',
-        ],
-        { shell: false, timeout: 25_000, maxBuffer: 4 * 1024 * 1024 },
-      );
-      const matches = [...(stderr || '').matchAll(/pts_time:([0-9]+(?:\.[0-9]+)?)/g)];
-      return matches.map((m) => Number(m[1])).filter((n) => Number.isFinite(n));
-    } catch {
-      return [];
-    }
-  };
-
-  let rawCuts = await probeSceneCuts(0.16);
-  if (rawCuts.length < 2 && videoDurationSec > 4) {
-    const subtleCuts = await probeSceneCuts(0.09);
-    if (subtleCuts.length > rawCuts.length) {
-      rawCuts = subtleCuts;
-    }
-  }
-
-  const shots = buildVisualShotsFromCutTimes(rawCuts, videoDurationSec);
-  console.log(
-    `[detectVideoShotBoundaries] Found ${shots.length} distinct visual shots (${shots[0]?.source || 'none'}): ${shots
-      .map((s) => `#${s.shotIndex}[${s.startSec.toFixed(2)}-${s.endSec.toFixed(2)}s]`)
-      .join(', ')}`,
-  );
-  return shots;
-}
 
 export async function runAiUpscalePipeline(params: {
   inputVideoPath: string;
@@ -705,652 +640,260 @@ Return calibrated JSON parameters:
   }
 }
 
-function computeHighMasterBitrateKbps(
-  width: number,
-  height: number,
-  fps: number,
-  inputBitRateBps?: number,
-): number {
-  const pixelsPerSec = Math.max(1, width * height * fps);
-  // ~0.22 bits per pixel for crisp master football motion without compression blocking
-  const pixelBasedKbps = Math.round((pixelsPerSec * 0.22) / 1000);
-  const sourceKbps = inputBitRateBps ? Math.round((inputBitRateBps / 1000) * 1.45) : 0;
-  return Math.max(14_000, Math.min(48_000, Math.max(pixelBasedKbps, sourceKbps)));
-}
-
-/**
- * Single-pass high-quality renderer:
- * 1. Restores original frame quality FIRST (hqdn3d denoise + cas/unsharp) before AE snapshot/transitions
- * 2. Executes keyframe-interpolated `ae-property-snapshot` + beat-synced 0.2-0.3s transitions in one pass
- * 3. Preserves original width, height (when aspect === 'original'), and fps at high bitrate
- * 4. Synchronizes audio stream cleanly without drift & emits full per-clip Debug Logs.
- */
-export async function renderHighQualityVideo(params: {
+export async function runTopazRealPipeline(params: {
   inputVideoPath: string;
-  inputAudioPath?: string;
   outputVideoPath: string;
-  videoMeta: AiMediaMeta & { hasAudio: boolean };
-  audioMeta?: AiMediaMeta;
-  segments: AiEditSegment[];
-  syncedClips: SyncedBeatClip[];
-  aspect: AiEditAspect;
-  aeSnapshot: AePropertySnapshot;
-  snapshotWarnings?: AeUnsupportedPropertyWarning[];
-  denoiseStrength?: number;
-  sharpenStrength?: number;
-  enableTransitions?: boolean;
-  pureSnapshotOnly?: boolean;
-  onProgress: (pct: number, label: string) => void;
+  previewVideoPath?: string;
+  inputMeta: AiMediaMeta & { hasAudio: boolean };
+  settings: TopazSettingsConfig;
+  importedPresetName?: string;
+  onStage: (status: 'rendering_ffmpeg', pct: number, label: string) => void;
 }): Promise<{
   outputMeta: AiMediaMeta;
-  exportSettings: ExportQualitySettings;
-  debugLogs: ClipDebugLog[];
+  report: TopazRenderReport;
+  previewGenerated: boolean;
 }> {
-  const pureSnapshotOnly = Boolean(params.pureSnapshotOnly);
-  const enableTransitions = Boolean(params.enableTransitions) && !pureSnapshotOnly;
-  const srcWidth = params.videoMeta.width || 1080;
-  const srcHeight = params.videoMeta.height || 1080;
-  const srcFps =
-    params.videoMeta.fps && Number.isFinite(params.videoMeta.fps) && params.videoMeta.fps >= 12
-      ? Number(params.videoMeta.fps.toFixed(2))
-      : 30;
-
-  const { width: outWidth, height: outHeight } = resolveAspectDimensions(
-    srcWidth,
-    srcHeight,
-    params.aspect,
-  );
-  const outFps = srcFps;
-
-  const denoiseStrength = Math.max(0.5, Math.min(6, Number(params.denoiseStrength) || 2.4));
-  const sharpenStrength = Math.max(0.2, Math.min(0.85, Number(params.sharpenStrength) || 0.52));
-  const bitrateKbps = computeHighMasterBitrateKbps(
-    outWidth,
-    outHeight,
-    outFps,
-    params.videoMeta.bitRate,
-  );
-
-  const exportSettings: ExportQualitySettings = {
-    width: outWidth,
-    height: outHeight,
-    fps: outFps,
-    bitrateKbps,
-    crf: 13,
-    singlePass: true,
-    qualityPreEnhanced: true,
-    denoiseStrength: Number(denoiseStrength.toFixed(2)),
-    sharpenStrength: Number(sharpenStrength.toFixed(2)),
-    audioSynced: Boolean(params.inputAudioPath),
-  };
-
-  const audioDur = Math.max(2, params.audioMeta?.durationSec || 30);
-  const { filterComplex, estimatedOutputSec } = buildFootballEditFilterComplex({
-    segments: params.segments,
-    outWidth,
-    outHeight,
-    outFps,
-    audioDurationSec: audioDur,
-    denoiseStrength,
-    sharpenStrength,
-    aeSnapshot: params.aeSnapshot,
-    enableTransitions,
-    pureSnapshotOnly,
+  const cleanSettings = sanitizeTopazSettings(params.settings);
+  const plan = buildTopazFfmpegPlan(cleanSettings, {
+    width: params.inputMeta.width,
+    height: params.inputMeta.height,
+    fps: params.inputMeta.fps,
+    durationSec: params.inputMeta.durationSec,
   });
 
-  const audioInputArgs = params.inputAudioPath
-    ? ['-stream_loop', '-1', '-i', params.inputAudioPath]
-    : ['-f', 'lavfi', '-i', 'anullsrc=channel_layout=stereo:sample_rate=48000'];
-
-  const args: string[] = [
-    '-i',
-    params.inputVideoPath,
-    ...audioInputArgs,
-    '-filter_complex',
-    filterComplex,
-    '-map',
-    '[vout]',
-    '-map',
-    '[aout]',
-    '-c:v',
-    'libx264',
-    '-b:v',
-    `${bitrateKbps}k`,
-    '-maxrate',
-    `${Math.round(bitrateKbps * 1.35)}k`,
-    '-bufsize',
-    `${bitrateKbps * 2}k`,
-    '-preset',
-    'fast',
-    '-profile:v',
-    'high',
-    '-pix_fmt',
-    'yuv420p',
-    '-r',
-    String(outFps),
-    '-c:a',
-    'aac',
-    '-b:a',
-    '256k',
-    '-ar',
-    '48000',
-    '-shortest',
-    '-movflags',
-    '+faststart',
-    params.outputVideoPath,
-  ];
-
-  await runFfmpegWithProgress(
-    args,
-    estimatedOutputSec,
-    42,
-    97,
-    params.onProgress,
-    `Single-pass master ${outWidth}×${outHeight} @ ${outFps}fps (${Math.round(bitrateKbps / 1000)} Mbps)...`,
-  );
-
-  const probedOut = await probeMediaFile(
-    params.outputVideoPath,
-    `ai-football-edit-${Date.now()}.mp4`,
-    'video/mp4',
-  );
-
-  const actualExportSettings: ExportQualitySettings = {
-    ...exportSettings,
-    width: probedOut.width || outWidth,
-    height: probedOut.height || outHeight,
-    fps: probedOut.fps || outFps,
-    bitrateKbps: probedOut.bitRate ? Math.round(probedOut.bitRate / 1000) : bitrateKbps,
-  };
-
-  // Build complete Debug Log for every clip
-  const debugLogs: ClipDebugLog[] = params.syncedClips.map((clip, idx) => {
-    const evalT = Number(Math.max(0, clip.peakTime - clip.start).toFixed(3));
-    const snapEval = applySnapshotAtTime(params.aeSnapshot, evalT, {
-      clipStart: clip.start,
-      clipEnd: clip.end,
-      width: actualExportSettings.width,
-      height: actualExportSettings.height,
-      transitionEffect: clip.effect,
-      transitionProgress: enableTransitions ? 0.5 : undefined,
-      disableTransitions: !enableTransitions,
-      reverseDirection: clip.reverseDirection,
-      logWarnings: true,
-    });
-
-    const combinedWarnings = [...(params.snapshotWarnings || []), ...snapEval.warnings];
-    const dedupWarnings = combinedWarnings.filter(
-      (w, wIdx, arr) =>
-        arr.findIndex(
-          (o) => o.matchName === w.matchName && o.propertyName === w.propertyName,
-        ) === wIdx,
-    );
-
-    const appliedEffectsAtPeak = [
-      ...snapEval.appliedEffects,
-      {
-        effectName: pureSnapshotOnly
-          ? 'Pure AE File Only (App FX Disabled)'
-          : enableTransitions
-            ? `Transition (${clip.transitionType})`
-            : 'Direct Cut (Transitions OFF)',
-        matchName: pureSnapshotOnly
-          ? 'PURE_AE_SNAPSHOT'
-          : enableTransitions
-            ? `XFADE:${clip.transitionType}`
-            : 'DIRECT_CONCAT',
-        property: 'Duration',
-        valueAtPeak: enableTransitions
-          ? `${clip.transitionDurationSec}s @ beat ${clip.nearestBeat.toFixed(2)}s`
-          : '0s',
-      },
-      {
-        effectName: enableTransitions
-          ? `Segment FX (${clip.effect})`
-          : `AE Snapshot Transform`,
-        matchName: enableTransitions ? `FX:${clip.effect}` : 'AE_SNAPSHOT',
-        property: 'Scale / Transform at Peak',
-        valueAtPeak: `scale=${snapEval.scale}x, pos=[${snapEval.x},${snapEval.y}], rot=${snapEval.rotationDeg}deg, opacity=${snapEval.opacity}, rev=${snapEval.reverseActive}`,
-      },
-    ];
-
-    return {
-      clipIndex: idx + 1,
-      clipType: clip.clipType,
-      start: clip.start,
-      end: clip.end,
-      peakTime: clip.peakTime,
-      nearestBeat: clip.nearestBeat,
-      transitionDurationSec: enableTransitions ? clip.transitionDurationSec : 0,
-      appliedPreset: clip.appliedPreset,
-      warnings: dedupWarnings,
-      exportSettings: actualExportSettings,
-      appliedEffectsAtPeak,
-    };
-  });
-
-  console.log(
-    `[renderHighQualityVideo] Exported ${actualExportSettings.width}x${actualExportSettings.height} @ ${actualExportSettings.fps}fps (${actualExportSettings.bitrateKbps} kbps). Clip Debug Logs:\n${JSON.stringify(debugLogs, null, 2)}`,
-  );
-
-  return {
-    outputMeta: probedOut,
-    exportSettings: actualExportSettings,
-    debugLogs,
-  };
-}
-
-export async function runAiFootballEditPipeline(params: {
-  inputVideoPath: string;
-  inputAudioPath?: string;
-  outputVideoPath: string;
-  videoMeta: AiMediaMeta & { hasAudio: boolean };
-  audioMeta?: AiMediaMeta;
-  style: AiEditStyle;
-  aspect: AiEditAspect;
-  aeSnapshotRaw?: unknown;
-  beatTimes?: number[];
-  denoiseStrength?: number;
-  sharpenPercent?: number;
-  enableTransitions?: boolean;
-  pureSnapshotOnly?: boolean;
-  strictAeMode?: boolean;
-  manualCuts?: ManualClipCut[];
-  beatHints?: {
-    bpm?: number;
-    suggestedCuts?: SuggestedCutPoint[];
-  };
-  onStage: (status: 'analyzing_ai' | 'rendering_ffmpeg', pct: number, label: string) => void;
-}): Promise<{
-  plan: AiFootballEditPlan;
-  outputMeta: AiMediaMeta;
-}> {
-  const pureSnapshotOnly = Boolean(params.pureSnapshotOnly);
-  const strictAeMode = Boolean(params.strictAeMode);
-  const enableTransitions = Boolean(params.enableTransitions) && !pureSnapshotOnly;
-
-  // Parse & validate optional user ae-property-snapshot JSON or load built-in preset snapshot
-  let activeSnapshot: AePropertySnapshot = AE_BUILTIN_SNAPSHOT_PRESETS[params.style];
-  let snapshotWarnings: AeUnsupportedPropertyWarning[] = [];
-  if (params.aeSnapshotRaw) {
-    const parsedSnap = parseAePropertySnapshot(params.aeSnapshotRaw, undefined, {
-      strict: strictAeMode,
-    });
-    activeSnapshot = parsedSnap.snapshot;
-    snapshotWarnings = parsedSnap.warnings;
-    for (const w of snapshotWarnings) {
-      console.warn(`[runAiFootballEditPipeline] ${w.unsupportedReason}`);
-    }
-  }
-
-  const videoDur = params.videoMeta.durationSec || 10;
-  const sharpenStr =
-    typeof params.sharpenPercent === 'number' && Number.isFinite(params.sharpenPercent)
-      ? computeRealtimeSharpenKernel(clampAiSharpenPercent(params.sharpenPercent)).ffmpegCasStrength
-      : 0.52;
-
-  // Fast direct path when the user trimmed explicit clips in Clip Cutter
-  if (Array.isArray(params.manualCuts) && params.manualCuts.length > 0) {
-    const beatList = (params.beatTimes || []).filter((t) => Number.isFinite(t) && t >= 0);
-    const manualSyncedClips: SyncedBeatClip[] = params.manualCuts.map((cut, idx) => {
-      const start = Number(Math.max(0, Math.min(videoDur - 0.25, cut.startSec)).toFixed(3));
-      const end = Number(Math.min(videoDur, Math.max(start + 0.25, cut.endSec)).toFixed(3));
-      const peakTime = Number(((start + end) * 0.5).toFixed(3));
-      const nearestBeat =
-        beatList.length > 0
-          ? Number(
-              beatList
-                .reduce((best, b) =>
-                  Math.abs(b - peakTime) < Math.abs(best - peakTime) ? b : best,
-                )
-                .toFixed(3),
-            )
-          : peakTime;
-      return {
-        index: idx + 1,
-        clipType: cut.label || `Manual Cut #${idx + 1}`,
-        start,
-        end,
-        peakTime,
-        nearestBeat,
-        beatOffsetSec: Number((nearestBeat - peakTime).toFixed(3)),
-        transitionDurationSec: enableTransitions ? 0.25 : 0,
-        transitionType: enableTransitions ? 'hblur' : 'none',
-        speedMultiplier: Math.max(0.25, Math.min(3, Number(cut.speedMultiplier) || 1)),
-        reverseDirection: cut.reverseDirection || 'forward',
-        effect: 'warp_chroma',
-        appliedPreset: activeSnapshot.name || params.style,
-        description: `User trimmed clip [${start.toFixed(2)}s–${end.toFixed(2)}s]`,
-      };
-    });
-
-    const manualSegments: AiEditSegment[] = manualSyncedClips.map((sc) => ({
-      index: sc.index,
-      sourceStartSec: sc.start,
-      sourceEndSec: sc.end,
-      speedMultiplier: sc.speedMultiplier,
-      reverseDirection: sc.reverseDirection,
-      effect: sc.effect,
-      transition: sc.transitionType,
-      beatTimeSec: sc.nearestBeat,
-      aiReason: sc.description || `Clip #${sc.index}`,
-      clipType: sc.clipType,
-      peakTimeSec: sc.peakTime,
-      nearestBeatSec: sc.nearestBeat,
-      transitionDurationSec: sc.transitionDurationSec,
-      appliedPreset: sc.appliedPreset,
-    }));
-
-    params.onStage(
-      'rendering_ffmpeg',
-      42,
-      `Rendering ${manualSegments.length} trimmed clips with pre-enhance & ${activeSnapshot.name || 'AE Snapshot'} (${enableTransitions ? 'Transitions ON' : 'Transitions OFF'})...`,
-    );
-
-    const rendered = await renderHighQualityVideo({
-      inputVideoPath: params.inputVideoPath,
-      inputAudioPath: params.inputAudioPath,
-      outputVideoPath: params.outputVideoPath,
-      videoMeta: params.videoMeta,
-      audioMeta: params.audioMeta,
-      segments: manualSegments,
-      syncedClips: manualSyncedClips,
-      aspect: params.aspect,
-      aeSnapshot: activeSnapshot,
-      snapshotWarnings,
-      denoiseStrength: params.denoiseStrength ?? 2.4,
-      sharpenStrength: sharpenStr,
-      enableTransitions,
-      pureSnapshotOnly,
-      onProgress: (pct, label) => params.onStage('rendering_ffmpeg', pct, label),
-    });
-
-    return {
-      plan: {
-        videoSummary: `Rendered ${manualSegments.length} custom trimmed clips directly with ${activeSnapshot.name || 'After Effects preset'}.`,
-        songVibe: params.inputAudioPath ? 'User audio track synced' : 'Direct cut timeline',
-        bpmEstimate: params.beatHints?.bpm || 128,
-        detectedMoments: manualSyncedClips.map((c) => ({
-          startSec: c.start,
-          endSec: c.end,
-          momentType: 'shot',
-          description: c.clipType,
-          importanceScore: 9,
-          suggestedAction: `${c.speedMultiplier}x ${c.reverseDirection}`,
-        })),
-        beatMarkers: [],
-        editSegments: manualSegments,
-        appliedSnapshotName: activeSnapshot.name || params.style,
-        syncedClips: manualSyncedClips,
-        snapshotWarnings,
-        exportSettings: rendered.exportSettings,
-        debugLogs: rendered.debugLogs,
-      },
-      outputMeta: rendered.outputMeta,
-    };
-  }
-
-  const ai = createGeminiClient();
-  const uploadedNames: Array<string | undefined> = [];
+  const trfPath = plan.needsTwoPassStab
+    ? `${params.outputVideoPath}.trf`
+    : undefined;
 
   try {
-    params.onStage(
-      'analyzing_ai',
-      15,
-      'Gemini AI watching every football shot & listening to your song beats...',
-    );
+    const durationSec = params.inputMeta.durationSec || 10;
 
-    if (!params.inputAudioPath || !params.audioMeta) {
-      throw new Error('Please upload a song or add clip cuts in the Clip Cutter.');
+    if (plan.needsTwoPassStab && trfPath) {
+      params.onStage(
+        'rendering_ffmpeg',
+        12,
+        `Topaz Stabilization Pass 1 (${plan.modelLabel}): analyzing camera shake...`,
+      );
+      const escapedTrf = trfPath.replace(/\\/g, '/').replace(/:/g, '\\:');
+      await runFfmpegWithProgress(
+        [
+          '-i',
+          params.inputVideoPath,
+          '-vf',
+          `vidstabdetect=shakiness=6:accuracy=12:result='${escapedTrf}'`,
+          '-f',
+          'null',
+          '-',
+        ],
+        durationSec,
+        12,
+        34,
+        (pct, label) => params.onStage('rendering_ffmpeg', pct, label),
+        'Topaz Stabilization Pass 1: computing motion vectors...',
+      );
     }
 
-    const [videoPartRes, audioPartRes, visualShots] = await Promise.all([
-      prepareGeminiMediaPart(ai, params.inputVideoPath, params.videoMeta.mimeType, 'video'),
-      prepareGeminiMediaPart(ai, params.inputAudioPath, params.audioMeta.mimeType, 'audio'),
-      detectVideoShotBoundaries(params.inputVideoPath, videoDur),
-    ]);
-    uploadedNames.push(videoPartRes.uploadedName, audioPartRes.uploadedName);
-
-    const audioDur = params.audioMeta.durationSec || 20;
-
-    const styleDesc =
-      params.style === 'viral_beat_montage'
-        ? 'Viral TikTok/Reels Football Edit (Reference Style): open with a clean smooth buildup shot leading right into the first vocal/beat hit, fire a bright exposure flash ("flash_impact" + "fadewhite") and whip blur ("hblur" / "whip_pan"), then cut rapidly (0.65s-1.15s) across STRICTLY DISTINCT visual shots with punchy zoom whips, clean glow hits, and razor-sharp dark+bright clarity.'
-        : params.style === 'pro_warp_reverse'
-          ? 'Modern Pro After Effects football edit: combine Warp Chroma lens/chromatic drops ("warp_chroma"), crisp Deep Glow hits ("deep_glow_hit"), directional Zoom Whip In/Out ("zoom_whip_in", "zoom_whip_out"), strategic REVERSE & BOOMERANG rebound cuts right before drops, and swish blur / squeeze whip transitions ("hblur", "squeezeh", "fadewhite", "diagtl").'
-          : params.style === 'twixtor_velocity'
-            ? 'Smooth Twixtor velocity ramps: fast 1.8x-2.4x zoom_whip_in buildups with reverse pre-drop rebounds into razor-sharp 0.45x-0.62x slow-motion on skill/goal beat drops.'
-            : params.style === 'aggressive_phonk'
-              ? 'High-energy aggressive phonk football edit: rapid beat cuts, heavy warp_chroma, shake_warp, rgb_glitch, flash_impact, and punchy reverse echoes on bass hits.'
-              : 'After Effects Beat-Sync pro football edit: balanced zoom_whip_in buildups, warp_chroma & deep_glow_hit on beat drops, shake_warp on shots/goals, and clean shot separation.';
-
-    const shotsSection =
-      visualShots.length > 0
-        ? `\nDETECTED DISTINCT VISUAL CAMERA SHOTS IN SOURCE VIDEO (${visualShots.length} shots):\n${visualShots
-            .slice(0, 14)
-            .map(
-              (s) =>
-                `- Shot #${s.shotIndex}: ${s.startSec.toFixed(2)}s to ${s.endSec.toFixed(2)}s (${s.durationSec.toFixed(2)}s, ${s.source})`,
-            )
-            .join('\n')}\nCRITICAL RULE: Every edit segment MUST stay strictly inside ONE distinct Shot range above and NEVER repeat the same shot consecutively.\n`
-        : '';
-
-    const activeHints = (params.beatHints?.suggestedCuts || []).filter((c) => c.enabled !== false);
-    const beatHintsSection =
-      activeHints.length > 0
-        ? `\nMEASURED REAL-TIME AUDIO BEAT GRID (${params.beatHints?.bpm || 128} BPM):\nUse these measured optimal beat cut timestamps as rhythmic anchors for your cut transitions, reverse rebounds & speed ramps:\n${activeHints
-            .slice(0, 12)
-            .map(
-              (c) =>
-                `- Beat #${c.index} @ ${c.beatTimeSec.toFixed(2)}s (${c.intensity}, ${c.suggestedSpeed}x, dir=${c.reverseDirection || 'forward'}, fx=${c.suggestedEffect})`,
-            )
-            .join('\n')}\n`
-        : '';
-
-    const promptText = `You are an elite After Effects football video editor powered by multimodal vision + audio beat intelligence.
-You are given:
-1. A football video (duration strictly ${videoDur.toFixed(2)} seconds).
-2. A music track chosen by the user (duration ${audioDur.toFixed(2)} seconds).
-Requested editing style: ${styleDesc}
-${shotsSection}${beatHintsSection}
-TASKS:
-1. Watch the ENTIRE football video and distinguish every distinct moment/shot (detectedMoments): goals, shots, dribbles, skill moves, tackles, passes, sprints, celebrations, crowd reactions, or slow buildup.
-2. Listen closely to the uploaded song and identify its BPM, mood, and exact beat hits / drops (beatMarkers).
-3. Design an exciting, non-boring After Effects edit sequence (editSegments, between 4 and 11 cuts):
-   - Separate and select distinct camera shots from the video (never overlap or repeat the same visual shot twice in a row).
-   - Sync dramatic moments & beat drops with crisp exposure flashes ("flash_impact"), whip pans ("whip_pan"), zoom whips ("zoom_whip_in"/"zoom_whip_out"), and Deep Glow hits ("deep_glow_hit").
-   - Use reverseDirection strategically ("reverse" or "boomerang" on 1 to 2 anticipation cuts and "forward" for primary action & slow-mo drops).
-   - All sourceStartSec and sourceEndSec MUST stay strictly between 0 and ${videoDur.toFixed(2)}.
-   - Choose effect per segment ONLY from: "warp_chroma", "zoom_whip_in", "zoom_whip_out", "deep_glow_hit", "shake_warp", "zoom_punch", "flash_impact", "camera_shake", "rgb_glitch", "whip_pan", "smooth_dissolve".
-   - Choose transition ONLY from: "hblur", "squeezeh", "squeezev", "smoothleft", "smoothright", "smoothup", "radial", "diagtl", "diagbr", "circleopen", "fadewhite", "fadeblack".
-   - Explain clearly in aiReason which distinct shot is happening and why this effect & timing syncs with the song beat.`;
-
-    const response = await generateContentWithRetry(
-      ai,
-      {
-        contents: {
-          parts: [videoPartRes.part, audioPartRes.part, { text: promptText }],
-        },
-        thinkingLevel: ThinkingLevel.MEDIUM,
-        config: {
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              videoSummary: { type: Type.STRING },
-              songVibe: { type: Type.STRING },
-              bpmEstimate: { type: Type.NUMBER },
-              detectedMoments: {
-                type: Type.ARRAY,
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    startSec: { type: Type.NUMBER },
-                    endSec: { type: Type.NUMBER },
-                    momentType: { type: Type.STRING },
-                    description: { type: Type.STRING },
-                    importanceScore: { type: Type.NUMBER },
-                    suggestedAction: { type: Type.STRING },
-                  },
-                  required: ['startSec', 'endSec', 'momentType', 'description', 'importanceScore'],
-                },
-              },
-              beatMarkers: {
-                type: Type.ARRAY,
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    timeSec: { type: Type.NUMBER },
-                    intensity: { type: Type.STRING },
-                    label: { type: Type.STRING },
-                  },
-                  required: ['timeSec', 'intensity', 'label'],
-                },
-              },
-              editSegments: {
-                type: Type.ARRAY,
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    sourceStartSec: { type: Type.NUMBER },
-                    sourceEndSec: { type: Type.NUMBER },
-                    speedMultiplier: { type: Type.NUMBER },
-                    reverseDirection: { type: Type.STRING },
-                    effect: { type: Type.STRING },
-                    transition: { type: Type.STRING },
-                    beatTimeSec: { type: Type.NUMBER },
-                    aiReason: { type: Type.STRING },
-                  },
-                  required: [
-                    'sourceStartSec',
-                    'sourceEndSec',
-                    'speedMultiplier',
-                    'reverseDirection',
-                    'effect',
-                    'transition',
-                    'aiReason',
-                  ],
-                },
-              },
-            },
-            required: [
-              'videoSummary',
-              'songVibe',
-              'bpmEstimate',
-              'detectedMoments',
-              'beatMarkers',
-              'editSegments',
-            ],
-          },
-        },
-      },
-      (note) => {
-        params.onStage('analyzing_ai', 18, note);
-      },
+    const renderStartPct = plan.needsTwoPassStab ? 36 : 18;
+    const needsPreviewProxy = Boolean(
+      params.previewVideoPath &&
+        (plan.outWidth > 1440 ||
+          plan.outHeight > 1440 ||
+          plan.targetFps > 60 ||
+          plan.codec === 'h265'),
     );
+    const renderEndPct = needsPreviewProxy ? 86 : 96;
 
-    const rawJson = (response.text || '{}').trim();
-    const parsed = JSON.parse(rawJson) as Partial<AiFootballEditPlan>;
-    const cleanPlan = sanitizeAiEditPlan(parsed, videoDur, Math.max(audioDur, 12));
+    const graph = plan.buildFilterGraph(trfPath);
 
-    // Combine measured audio beats + Gemini beat markers for accurate beatTimes[]
-    const combinedBeatTimes = Array.from(
-      new Set([
-        ...(params.beatTimes || []),
-        ...activeHints.map((c) => c.beatTimeSec),
-        ...cleanPlan.beatMarkers.map((b) => b.timeSec),
-      ]),
-    )
-      .filter((t) => Number.isFinite(t) && t >= 0)
-      .sort((a, b) => a - b);
+    const encoderTailArgs: string[] = [];
+    if (plan.codec === 'h265') {
+      encoderTailArgs.push(
+        '-c:v',
+        'libx265',
+        '-crf',
+        String(plan.crf),
+        '-preset',
+        'faster',
+        '-tag:v',
+        'hvc1',
+        '-pix_fmt',
+        'yuv420p',
+      );
+    } else {
+      encoderTailArgs.push(
+        '-c:v',
+        'libx264',
+        '-crf',
+        String(plan.crf),
+        '-preset',
+        'faster',
+        '-profile:v',
+        'high',
+        '-level:v',
+        '5.1',
+        '-pix_fmt',
+        'yuv420p',
+      );
+    }
 
-    // Enforce genuine visual shot separation using FFmpeg-detected shot boundaries
-    const distinctSegments = assignDistinctShotSegments({
-      visualShots,
-      beatTimes: combinedBeatTimes,
-      style: params.style,
-      videoDurationSec: videoDur,
-      audioDurationSec: Math.max(audioDur, 12),
-      existingSegments: cleanPlan.editSegments,
-      appliedPreset: activeSnapshot.name || params.style,
-    });
+    if (params.inputMeta.hasAudio) {
+      encoderTailArgs.push('-c:a', 'aac', '-b:a', '256k');
+    } else {
+      encoderTailArgs.push('-an');
+    }
+    encoderTailArgs.push('-movflags', '+faststart');
 
-    const syncedMetaClips = syncClipsToAudioBeats({
-      detectedShots: distinctSegments.map((seg) => ({
-        clipType: seg.clipType || 'shot',
-        peakTime: Number(((seg.sourceStartSec + seg.sourceEndSec) * 0.5).toFixed(3)),
-        description: seg.aiReason,
-        speedMultiplier: seg.speedMultiplier,
-        effect: seg.effect,
-        reverseDirection: seg.reverseDirection,
-        transitionType: seg.transition,
-      })),
-      beatTimes: combinedBeatTimes,
-      videoDurationSec: videoDur,
-      transitionDurationSec: 0.24,
-      appliedPreset: activeSnapshot.name || params.style,
-    });
+    let usedNeuralFaceRecovery = false;
+    let facesRestoredCount = 0;
 
-    // Preserve strict camera-cut boundaries [sourceStartSec, sourceEndSec] from distinctSegments
-    const syncedClips: SyncedBeatClip[] = syncedMetaClips.map((sc, idx) => {
-      const seg = distinctSegments[idx];
-      return {
-        ...sc,
-        start: seg.sourceStartSec,
-        end: seg.sourceEndSec,
-        peakTime: Number(((seg.sourceStartSec + seg.sourceEndSec) * 0.5).toFixed(3)),
-        transitionDurationSec: enableTransitions ? seg.transitionDurationSec || sc.transitionDurationSec : 0,
-        transitionType: enableTransitions ? seg.transition || sc.transitionType : 'none',
-      };
-    });
+    if (
+      plan.faceRecoveryEnabled &&
+      params.inputMeta.width &&
+      params.inputMeta.height
+    ) {
+      usedNeuralFaceRecovery = true;
+      params.onStage(
+        'rendering_ffmpeg',
+        renderStartPct,
+        `Topaz ${plan.modelLabel} + Neural Face AI: initializing RetinaFace & GPEN-BFR...`,
+      );
 
-    const syncedRenderSegments: AiEditSegment[] = distinctSegments.map((seg, idx) => ({
-      ...seg,
-      index: idx + 1,
-      beatTimeSec: syncedClips[idx]?.nearestBeat ?? seg.beatTimeSec,
-      nearestBeatSec: syncedClips[idx]?.nearestBeat ?? seg.nearestBeatSec,
-      transitionDurationSec: syncedClips[idx]?.transitionDurationSec ?? (enableTransitions ? 0.24 : 0),
-    }));
+      const filterArgs: string[] = [];
+      if (graph.useFilterComplex) {
+        filterArgs.push(
+          '-filter_complex',
+          graph.graphString,
+          '-map',
+          graph.outputPad || '[vout]',
+        );
+        if (params.inputMeta.hasAudio) {
+          filterArgs.push('-map', '1:a?');
+        }
+      } else {
+        filterArgs.push('-vf', graph.graphString, '-map', '0:v');
+        if (params.inputMeta.hasAudio) {
+          filterArgs.push('-map', '1:a?');
+        }
+      }
 
-    cleanPlan.editSegments = syncedRenderSegments;
-    cleanPlan.syncedClips = syncedClips;
-    cleanPlan.appliedSnapshotName = activeSnapshot.name || params.style;
-    cleanPlan.snapshotWarnings = snapshotWarnings;
+      const faceRes = await restoreVideoFacesWithTopazEncoder({
+        inputVideoPath: params.inputVideoPath,
+        width: params.inputMeta.width,
+        height: params.inputMeta.height,
+        srcFps: params.inputMeta.fps || 30,
+        durationSec,
+        strength01: plan.faceRecoveryStrength / 100,
+        hasAudio: params.inputMeta.hasAudio,
+        preFilterChainBeforeAudio: filterArgs,
+        encoderTailArgs,
+        outputVideoPath: params.outputVideoPath,
+        startPct: renderStartPct,
+        endPct: renderEndPct,
+        onProgress: (pct, label) => params.onStage('rendering_ffmpeg', pct, label),
+      });
+      facesRestoredCount = faceRes.facesRestoredCount;
+    } else {
+      params.onStage(
+        'rendering_ffmpeg',
+        renderStartPct,
+        `Rendering Topaz ${plan.modelLabel} (${plan.outWidth}×${plan.outHeight} @ ${plan.targetFps}fps, ${plan.codec.toUpperCase()})...`,
+      );
 
-    params.onStage(
-      'rendering_ffmpeg',
-      42,
-      `Rendering ${syncedRenderSegments.length} beat-synced clips with pre-denoise/sharpen & ${activeSnapshot.name || 'AE Snapshot'}...`,
+      const args: string[] = ['-i', params.inputVideoPath];
+
+      if (graph.useFilterComplex) {
+        args.push(
+          '-filter_complex',
+          graph.graphString,
+          '-map',
+          graph.outputPad || '[vout]',
+        );
+        if (params.inputMeta.hasAudio) {
+          args.push('-map', '0:a?');
+        }
+      } else {
+        args.push('-vf', graph.graphString);
+      }
+
+      args.push(...encoderTailArgs, params.outputVideoPath);
+
+      await runFfmpegWithProgress(
+        args,
+        durationSec,
+        renderStartPct,
+        renderEndPct,
+        (pct, label) => params.onStage('rendering_ffmpeg', pct, label),
+        `Topaz ${plan.modelLabel}: processing ${plan.outWidth}×${plan.outHeight}...`,
+      );
+    }
+
+    let previewGenerated = false;
+    if (needsPreviewProxy && params.previewVideoPath) {
+      const previewScale =
+        plan.outWidth >= plan.outHeight
+          ? 'scale=1280:-2:flags=lanczos'
+          : 'scale=-2:1280:flags=lanczos';
+      const previewFps = Math.min(60, Math.max(24, plan.targetFps));
+      await runFfmpegWithProgress(
+        [
+          '-i',
+          params.outputVideoPath,
+          '-vf',
+          `${previewScale},fps=${previewFps},format=yuv420p`,
+          '-c:v',
+          'libx264',
+          '-crf',
+          '19',
+          '-preset',
+          'veryfast',
+          '-profile:v',
+          'main',
+          '-level:v',
+          '4.1',
+          '-an',
+          '-movflags',
+          '+faststart',
+          params.previewVideoPath,
+        ],
+        durationSec,
+        86,
+        97,
+        (pct, label) => params.onStage('rendering_ffmpeg', pct, label),
+        'Preparing browser-compatible Before/After preview stream...',
+      );
+      previewGenerated = fs.existsSync(params.previewVideoPath);
+    }
+
+    const baseFileName = params.inputMeta.fileName.replace(/\.[^.]+$/, '');
+    const probedOut = await probeMediaFile(
+      params.outputVideoPath,
+      `topaz-${cleanSettings.model}-${baseFileName}.mp4`,
+      'video/mp4',
     );
-
-    const rendered = await renderHighQualityVideo({
-      inputVideoPath: params.inputVideoPath,
-      inputAudioPath: params.inputAudioPath,
-      outputVideoPath: params.outputVideoPath,
-      videoMeta: params.videoMeta,
-      audioMeta: params.audioMeta,
-      segments: syncedRenderSegments,
-      syncedClips,
-      aspect: params.aspect,
-      aeSnapshot: activeSnapshot,
-      snapshotWarnings,
-      denoiseStrength: params.denoiseStrength ?? 2.4,
-      sharpenStrength: sharpenStr,
-      enableTransitions,
-      pureSnapshotOnly,
-      onProgress: (pct, label) => params.onStage('rendering_ffmpeg', pct, label),
-    });
-
-    cleanPlan.exportSettings = rendered.exportSettings;
-    cleanPlan.debugLogs = rendered.debugLogs;
 
     return {
-      plan: cleanPlan,
-      outputMeta: rendered.outputMeta,
+      outputMeta: probedOut,
+      report: {
+        modelLabel: plan.modelLabel,
+        appliedFilterChain: usedNeuralFaceRecovery
+          ? `RetinaFace-10G + GPEN-BFR-256 (${plan.faceRecoveryStrength}%) → ${graph.summaryChain}`
+          : graph.summaryChain,
+        usedTwoPassStabilization: plan.needsTwoPassStab,
+        usedOriginalDetailBlend: plan.usedOriginalDetailBlend,
+        usedNeuralFaceRecovery,
+        facesRestoredCount,
+        interpolationApplied: plan.interpolationApplied,
+        importedPresetName: params.importedPresetName || cleanSettings.presetName,
+      },
+      previewGenerated,
     };
-  } catch (err) {
-    throw new Error(formatGeminiErrorMessage(err));
   } finally {
-    await cleanupUploadedFiles(ai, uploadedNames);
+    if (trfPath) {
+      try {
+        if (fs.existsSync(trfPath)) fs.unlinkSync(trfPath);
+      } catch {
+        // Ignore temp file cleanup error
+      }
+    }
   }
 }

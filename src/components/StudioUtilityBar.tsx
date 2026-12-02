@@ -31,13 +31,38 @@ export function StudioUtilityBar({
 
   const [avatarFailed, setAvatarFailed] = useState(false);
 
+  const [serverPublicUrl, setServerPublicUrl] = useState('');
+
   useEffect(() => {
     setAvatarFailed(false);
   }, [currentUser?.avatarUrl]);
 
+  useEffect(() => {
+    let active = true;
+    fetch('/api/public-url', { cache: 'no-store' })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: { publicUrl?: string } | null) => {
+        if (active && data?.publicUrl) {
+          setServerPublicUrl(data.publicUrl);
+        }
+      })
+      .catch(() => {
+        // Fallback to window origin
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
   async function handleShareOrCopy() {
-    const shareUrl =
+    const localUrl =
       buildShareableAppUrl(window.location.origin, '/') || window.location.href;
+    const isLocalOrDev =
+      window.location.hostname === 'localhost' ||
+      window.location.hostname === '127.0.0.1' ||
+      window.location.hostname.startsWith('ais-dev-');
+    const shareUrl =
+      isLocalOrDev && serverPublicUrl ? serverPublicUrl : localUrl || serverPublicUrl;
     const outcome = await shareAppLink({
       url: shareUrl,
       title: 'topazedent.hup — Manual 8K Video Enhancement Studio',

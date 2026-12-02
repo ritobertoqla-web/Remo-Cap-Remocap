@@ -365,9 +365,19 @@ export function buildShareableAppUrl(origin: string, pathname = '/'): string {
   if (!/^https?:\/\//i.test(rawOrigin)) {
     return '';
   }
+  let normalizedOrigin = rawOrigin;
+  try {
+    const parsed = new URL(rawOrigin);
+    if (parsed.hostname.toLowerCase().startsWith('ais-dev-')) {
+      parsed.hostname = `ais-pre-${parsed.hostname.slice('ais-dev-'.length)}`;
+    }
+    normalizedOrigin = parsed.origin;
+  } catch {
+    return '';
+  }
   const cleanPath = String(pathname || '/').trim() || '/';
   const normalizedPath = cleanPath.startsWith('/') ? cleanPath : `/${cleanPath}`;
-  return `${rawOrigin}${normalizedPath === '/' ? '/' : normalizedPath}`;
+  return `${normalizedOrigin}${normalizedPath === '/' ? '/' : normalizedPath}`;
 }
 
 export function filterItemsForOwner<T extends { userId?: string }>(
@@ -428,17 +438,15 @@ export function parseStudioViewFromHash(hash: string): StudioView {
     .trim()
     .replace(/^#/, '')
     .toLowerCase();
-  if (clean === 'ai-upscale' || clean === 'upscale') return 'ai-upscale';
-  if (clean === 'ai-edit' || clean === 'football-edit' || clean === 'edit')
-    return 'ai-edit';
   if (
-    clean === 'aep-converter' ||
-    clean === 'aep' ||
-    clean === 'aep-extractor' ||
-    clean === 'convert-aep'
+    clean === 'topaz-studio' ||
+    clean === 'topaz' ||
+    clean === 'topaz-settings' ||
+    clean === 'topaz-video-ai'
   ) {
-    return 'aep-converter';
+    return 'topaz-studio';
   }
+  if (clean === 'ai-upscale' || clean === 'upscale') return 'ai-upscale';
   if (clean === 'submit' || clean === 'submit-video') return 'submit';
   if (clean === 'results' || clean === 'track-order' || clean === 'my-videos')
     return 'results';

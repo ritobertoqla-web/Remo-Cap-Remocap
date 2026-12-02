@@ -309,7 +309,7 @@ export function UploadSection({
                   ref={fileInputRef}
                   id="video-file-input"
                   type="file"
-                  accept="video/*,.mkv,.mov,.mxf,.avi,.webm,.mp4,.ts,.prores,.r3d,.braw,.hevc"
+                  accept="video/*,.mp4,.mov,.mkv,.webm,.avi,.mxf"
                   onChange={(e) => void handleFileSelect(e.target.files?.[0])}
                   className="sr-only"
                 />

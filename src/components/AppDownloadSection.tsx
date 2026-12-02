@@ -11,7 +11,7 @@ import {
   Smartphone,
   Terminal,
 } from 'lucide-react';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { usePWAInstall } from '../hooks/usePWAInstall';
 import type { TranslationBundle } from '../utils/i18n';
 import { copyTextReliable, shareAppLink } from '../utils/shareApp';
@@ -35,11 +35,43 @@ export function AppDownloadSection({ t }: AppDownloadSectionProps) {
   } = usePWAInstall();
   const [showPhoneGuide, setShowPhoneGuide] = useState(false);
   const [copyStatus, setCopyStatus] = useState<'idle' | 'copied' | 'shared'>('idle');
+  const [serverPublicUrl, setServerPublicUrl] = useState('');
+  const [serverPreviewHost, setServerPreviewHost] = useState(false);
 
-  const appShareUrl =
+  useEffect(() => {
+    let active = true;
+    fetch('/api/public-url', { cache: 'no-store' })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: { publicUrl?: string; isPreviewHost?: boolean } | null) => {
+        if (!active || !data?.publicUrl) return;
+        setServerPublicUrl(data.publicUrl);
+        setServerPreviewHost(Boolean(data.isPreviewHost));
+      })
+      .catch(() => {
+        // Fallback to window origin
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const localShareUrl =
     typeof window !== 'undefined'
       ? buildShareableAppUrl(window.location.origin, '/') || window.location.href
       : '';
+
+  const isLocalHost =
+    typeof window !== 'undefined' &&
+    (window.location.hostname === 'localhost' ||
+      window.location.hostname === '127.0.0.1' ||
+      window.location.hostname.startsWith('ais-dev-'));
+
+  const appShareUrl =
+    isLocalHost && serverPublicUrl
+      ? serverPublicUrl
+      : localShareUrl || serverPublicUrl;
+
+  const showPublicNotice = isPrivatePreview || serverPreviewHost;
 
   async function handleCopyAppLink() {
     const ok = await copyTextReliable(appShareUrl);
@@ -305,6 +337,14 @@ export function AppDownloadSection({ t }: AppDownloadSectionProps) {
               <p className="text-xs leading-relaxed text-zinc-400 sm:text-sm">
                 {t.shareCardSubtitle}
               </p>
+              {showPublicNotice ? (
+                <p
+                  data-testid="share-public-notice"
+                  className="text-xs leading-relaxed text-emerald-300/90"
+                >
+                  {t.sharePublicNotice}
+                </p>
+              ) : null}
             </div>
 
             <div className="flex flex-1 flex-col gap-2.5 sm:flex-row sm:items-center lg:max-w-xl">

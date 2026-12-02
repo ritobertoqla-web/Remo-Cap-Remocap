@@ -7,8 +7,6 @@ import express, { type NextFunction, type Request, type Response } from 'express
 import { WebSocketServer, WebSocket } from 'ws';
 import { createServer as createViteServer } from 'vite';
 import type {
-  AiEditAspect,
-  AiEditStyle,
   AiStudioJobPublic,
   AiUpscaleTarget,
   BookingStatus,
@@ -23,6 +21,7 @@ import type {
 } from './src/types/studio';
 import {
   MIN_WAIT_MS,
+  buildShareableAppUrl,
   calculateUsageScore,
   clampSharpenPercent,
   detectQualityLabel,
@@ -43,10 +42,11 @@ import {
 } from './src/utils/studioRules';
 import {
   probeMediaFile,
-  runAiFootballEditPipeline,
   runAiUpscalePipeline,
+  runTopazRealPipeline,
 } from './server/aiMediaEngine';
-import { parseAePropertySnapshot } from './src/utils/aeSnapshotEngine';
+import { buildSignedAndroidApkForOrigin } from './server/androidApkBuilder';
+import { sanitizeTopazSettings } from './src/utils/topazEngine';
 
 const PORT = Number(process.env.PORT) || 3000;
 const ROOT_DIR = process.cwd();
@@ -190,13 +190,12 @@ function toPublicAiJob(job: StoredAiJob, includeToken?: string): AiStudioJobPubl
     completedAt: job.completedAt,
     error: job.error,
     upscaleTarget: job.upscaleTarget,
-    editStyle: job.editStyle,
-    editAspect: job.editAspect,
     inputVideo: job.inputVideo,
     inputAudio: job.inputAudio,
     outputVideo: job.outputVideo,
     upscaleAnalysis: job.upscaleAnalysis,
-    footballPlan: job.footballPlan,
+    topazSettings: job.topazSettings,
+    topazReport: job.topazReport,
     jobToken: includeToken,
   };
 }
@@ -594,29 +593,87 @@ async function startServer() {
     });
   });
 
-  // Standalone PC Desktop App Launcher Downloads (Windows / macOS / Linux)
-  app.get('/api/app-launcher/:platform', (req, res) => {
-    const platform = String(req.params.platform || '').toLowerCase();
+  function resolveShareableOrigin(req: Request): string {
     const rawProto = req.headers['x-forwarded-proto'] === 'https' || req.secure ? 'https' : 'http';
     const rawHost = String(req.get('host') || 'localhost:3000').split(',')[0].trim();
-    const envOrigin = process.env.APP_URL?.trim();
+    const sharedEnv = process.env.SHARED_APP_URL?.trim();
+    const appEnv = process.env.APP_URL?.trim();
     const candidateOrigin =
-      envOrigin && /^https?:\/\//i.test(envOrigin)
-        ? envOrigin
-        : `${rawProto}://${rawHost}`;
-
-    let safeOrigin = '';
+      sharedEnv && /^https?:\/\//i.test(sharedEnv)
+        ? sharedEnv
+        : appEnv && /^https?:\/\//i.test(appEnv)
+          ? appEnv
+          : `${rawProto}://${rawHost}`;
+    const shareable = buildShareableAppUrl(candidateOrigin, '/') || candidateOrigin;
     try {
-      const parsed = new URL(candidateOrigin);
+      const parsed = new URL(shareable);
       if (
         (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
         /^[a-zA-Z0-9.:-]+$/.test(parsed.host)
       ) {
-        safeOrigin = `${parsed.protocol}//${parsed.host}`;
+        return `${parsed.protocol}//${parsed.host}`;
       }
     } catch {
-      safeOrigin = '';
+      return '';
     }
+    return '';
+  }
+
+  function sendSignedAndroidApk(req: Request, res: Response) {
+    const apkTemplatePath = path.resolve(ROOT_DIR, 'public', 'downloads', 'topazedent-hup.apk');
+    if (!fs.existsSync(apkTemplatePath)) {
+      res.status(404).json({ error: 'Android APK package is not available yet.' });
+      return;
+    }
+
+    const safeOrigin = resolveShareableOrigin(req);
+    if (!safeOrigin) {
+      res.status(400).json({ error: 'Invalid application origin.' });
+      return;
+    }
+
+    try {
+      const signedApkBuffer = buildSignedAndroidApkForOrigin({
+        templateApkPath: apkTemplatePath,
+        targetOrigin: safeOrigin,
+      });
+      res.setHeader('Content-Type', 'application/vnd.android.package-archive');
+      res.setHeader('Content-Disposition', 'attachment; filename="topazedent-hup.apk"');
+      res.setHeader('Content-Length', String(signedApkBuffer.length));
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Cache-Control', 'no-store');
+      res.send(signedApkBuffer);
+    } catch (err) {
+      console.error('Failed to build origin-patched Android APK:', err);
+      const stat = fs.statSync(apkTemplatePath);
+      res.setHeader('Content-Type', 'application/vnd.android.package-archive');
+      res.setHeader('Content-Disposition', 'attachment; filename="topazedent-hup.apk"');
+      res.setHeader('Content-Length', String(stat.size));
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Cache-Control', 'no-store');
+      fs.createReadStream(apkTemplatePath).pipe(res);
+    }
+  }
+
+  // Resolved Public Share URL (automatically converts private ais-dev- URLs to public ais-pre- URLs)
+  app.get('/api/public-url', (req, res) => {
+    const safeOrigin = resolveShareableOrigin(req);
+    const publicUrl = safeOrigin ? `${safeOrigin}/` : '';
+    res.json({
+      publicUrl,
+      isPreviewHost: publicUrl.includes('ais-pre-'),
+    });
+  });
+
+  // Direct APK route ensures even static link downloads carry this live server origin
+  app.get('/downloads/topazedent-hup.apk', (req, res) => {
+    sendSignedAndroidApk(req, res);
+  });
+
+  // Standalone Desktop & Android App Downloads
+  app.get('/api/app-launcher/:platform', (req, res) => {
+    const platform = String(req.params.platform || '').toLowerCase();
+    const safeOrigin = resolveShareableOrigin(req);
 
     if (!safeOrigin) {
       res.status(400).json({ error: 'Invalid application origin.' });
@@ -624,18 +681,7 @@ async function startServer() {
     }
 
     if (platform === 'android') {
-      const apkPath = path.resolve(ROOT_DIR, 'public', 'downloads', 'topazedent-hup.apk');
-      if (!fs.existsSync(apkPath)) {
-        res.status(404).json({ error: 'Android APK package is not available yet.' });
-        return;
-      }
-      const stat = fs.statSync(apkPath);
-      res.setHeader('Content-Type', 'application/vnd.android.package-archive');
-      res.setHeader('Content-Disposition', 'attachment; filename="topazedent-hup.apk"');
-      res.setHeader('Content-Length', String(stat.size));
-      res.setHeader('X-Content-Type-Options', 'nosniff');
-      res.setHeader('Cache-Control', 'no-cache');
-      fs.createReadStream(apkPath).pipe(res);
+      sendSignedAndroidApk(req, res);
       return;
     }
 
@@ -2362,130 +2408,15 @@ async function startServer() {
     }
   });
 
-  app.post('/api/ai/football-edit/start', async (req, res) => {
+  app.post('/api/ai/topaz/start', async (req, res) => {
     try {
       const body = req.body ?? {};
       const userId = extractUserIdFromReq(req);
-
-      const rawStyle = String(body.style || 'viral_beat_montage');
-      const style: AiEditStyle =
-        rawStyle === 'viral_beat_montage' ||
-        rawStyle === 'pro_warp_reverse' ||
-        rawStyle === 'twixtor_velocity' ||
-        rawStyle === 'aggressive_phonk' ||
-        rawStyle === 'after_effects_sync'
-          ? rawStyle
-          : 'viral_beat_montage';
-
-      const rawAspect = String(body.aspect || 'original');
-      const aspect: AiEditAspect =
-        rawAspect === '9:16' ||
-        rawAspect === '16:9' ||
-        rawAspect === '1:1' ||
-        rawAspect === 'original'
-          ? rawAspect
-          : 'original';
-
-      const detectedBpm = Number.isFinite(Number(body.detectedBpm))
-        ? Math.max(60, Math.min(200, Math.round(Number(body.detectedBpm))))
-        : undefined;
-      const beatTimes: number[] = Array.isArray(body.beatTimes)
-        ? body.beatTimes
-            .map((t: unknown) => Number(t))
-            .filter((t: number) => Number.isFinite(t) && t >= 0)
-            .slice(0, 200)
-        : [];
-      const sharpenPercent = Number.isFinite(Number(body.sharpenPercent))
-        ? Math.max(0, Math.min(100, Math.round(Number(body.sharpenPercent))))
-        : 60;
-      const denoiseStrength = Number.isFinite(Number(body.denoiseStrength))
-        ? Math.max(0.5, Math.min(6, Number(body.denoiseStrength)))
-        : 2.4;
-
-      const strictAeMode = body.strictAeMode === true;
-      const pureSnapshotOnly = body.pureSnapshotOnly === true;
-
-      let aeSnapshotRaw: unknown;
-      if (body.aeSnapshot !== undefined && body.aeSnapshot !== null) {
-        try {
-          parseAePropertySnapshot(body.aeSnapshot, undefined, { strict: strictAeMode });
-          aeSnapshotRaw = body.aeSnapshot;
-        } catch (err) {
-          res.status(400).json({
-            error:
-              err instanceof Error
-                ? err.message
-                : 'Invalid ae-property-snapshot JSON payload.',
-          });
-          return;
-        }
-      }
-
-      const enableTransitions = body.enableTransitions === true && !pureSnapshotOnly;
-      const manualCutsRaw = Array.isArray(body.manualCuts) ? body.manualCuts.slice(0, 20) : [];
-      const manualCuts: import('./src/types/studio').ManualClipCut[] = manualCutsRaw
-        .filter((c: unknown): c is Record<string, unknown> => Boolean(c && typeof c === 'object'))
-        .map((c: Record<string, unknown>, idx: number) => {
-          const startSec = Math.max(0, Number(c.startSec) || 0);
-          const endSec = Math.max(startSec + 0.25, Number(c.endSec) || startSec + 1.0);
-          return {
-            id: String(c.id || `cut-${idx + 1}`).slice(0, 48),
-            label: String(c.label || `Clip #${idx + 1}`).slice(0, 48),
-            startSec: Number(startSec.toFixed(3)),
-            endSec: Number(endSec.toFixed(3)),
-            speedMultiplier: Math.max(0.25, Math.min(3, Number(c.speedMultiplier) || 1)),
-            reverseDirection: (
-              ['forward', 'reverse', 'boomerang'].includes(String(c.reverseDirection))
-                ? String(c.reverseDirection)
-                : 'forward'
-            ) as import('./src/types/studio').AiReverseDirection,
-            applyAeFile: c.applyAeFile !== false,
-          };
-        });
-
-      const suggestedCutsRaw = Array.isArray(body.suggestedCutPoints)
-        ? body.suggestedCutPoints.slice(0, 14)
-        : [];
-      const suggestedCuts = suggestedCutsRaw
-        .filter((c: unknown): c is Record<string, unknown> => Boolean(c && typeof c === 'object'))
-        .map((c: Record<string, unknown>, idx: number) => ({
-          id: String(c.id || `cut-${idx + 1}`).slice(0, 48),
-          index: Math.max(1, Math.round(Number(c.index) || idx + 1)),
-          beatTimeSec: Math.max(0, Number(c.beatTimeSec) || 0),
-          videoStartSec: Math.max(0, Number(c.videoStartSec) || 0),
-          videoEndSec: Math.max(0.5, Number(c.videoEndSec) || 1.5),
-          suggestedSpeed: Math.max(0.4, Math.min(2.5, Number(c.suggestedSpeed) || 1)),
-          reverseDirection: (
-            ['forward', 'reverse', 'boomerang'].includes(String(c.reverseDirection))
-              ? String(c.reverseDirection)
-              : 'forward'
-          ) as import('./src/types/studio').AiReverseDirection,
-          suggestedEffect: (
-            [
-              'warp_chroma',
-              'zoom_whip_in',
-              'zoom_whip_out',
-              'deep_glow_hit',
-              'shake_warp',
-              'zoom_punch',
-              'flash_impact',
-              'camera_shake',
-              'rgb_glitch',
-              'whip_pan',
-              'smooth_dissolve',
-            ].includes(String(c.suggestedEffect))
-              ? String(c.suggestedEffect)
-              : 'warp_chroma'
-          ) as import('./src/types/studio').AiFootballEffectType,
-          intensity: (
-            ['soft', 'build', 'hit', 'drop'].includes(String(c.intensity))
-              ? String(c.intensity)
-              : 'hit'
-          ) as 'soft' | 'build' | 'hit' | 'drop',
-          confidence: Math.max(0, Math.min(100, Math.round(Number(c.confidence) || 80))),
-          label: String(c.label || 'Beat cut').slice(0, 80),
-          enabled: c.enabled !== false,
-        }));
+      const settings = sanitizeTopazSettings(body.settings);
+      const importedPresetName =
+        typeof body.importedPresetName === 'string' && body.importedPresetName.trim()
+          ? body.importedPresetName.trim().slice(0, 80)
+          : settings.presetName;
 
       let inputVideoPath = '';
       let storedVideoName = '';
@@ -2493,29 +2424,33 @@ async function startServer() {
       let videoMime = 'video/mp4';
       let videoFromPublic = false;
 
-      if (body.useSampleVideo === true) {
-        const sampleRel = 'VID_20261128_150320_a4a0b44e.mp4';
-        const samplePath = confinePath(
-          path.resolve(ROOT_DIR, 'public', 'assets', 'aistudio'),
-          sampleRel,
-        );
-        if (!fs.existsSync(samplePath)) {
-          res.status(404).json({ error: 'Sample football video is unavailable.' });
+      if (body.useSampleClip === true) {
+        const publicAssetsDir = path.resolve(ROOT_DIR, 'public', 'assets', 'aistudio');
+        const primarySample = 'VID_20261128_150320_a4a0b44e.mp4';
+        const fallbackSample = 'YouCut_20261128_202950133_84585821.mp4';
+        const primaryPath = confinePath(publicAssetsDir, primarySample);
+        const fallbackPath = confinePath(publicAssetsDir, fallbackSample);
+        const chosenSample = fs.existsSync(primaryPath)
+          ? { rel: primarySample, full: primaryPath }
+          : { rel: fallbackSample, full: fallbackPath };
+
+        if (!fs.existsSync(chosenSample.full)) {
+          res.status(404).json({ error: 'Sample video clip is unavailable.' });
           return;
         }
-        inputVideoPath = samplePath;
-        storedVideoName = sampleRel;
-        videoFileName = 'Sample_Football_Clip.mp4';
+        inputVideoPath = chosenSample.full;
+        storedVideoName = chosenSample.rel;
+        videoFileName = 'Topaz_Sample_Clip.mp4';
         videoFromPublic = true;
       } else {
         const videoSessionId = String(body.videoSessionId || '').trim();
         const vSession = activeSessions.get(videoSessionId);
         if (!vSession || vSession.kind !== 'ai_video') {
-          res.status(400).json({ error: 'Please upload your football video first.' });
+          res.status(400).json({ error: 'Please upload a video file first.' });
           return;
         }
         if (!fs.existsSync(vSession.targetPath)) {
-          res.status(400).json({ error: 'Uploaded football video file is missing.' });
+          res.status(400).json({ error: 'Uploaded video file is missing.' });
           return;
         }
         const vStat = fs.statSync(vSession.targetPath);
@@ -2529,90 +2464,38 @@ async function startServer() {
         videoFileName = vSession.fileName;
         videoMime = vSession.mimeType;
         activeSessions.delete(videoSessionId);
+        saveUploadSessions();
       }
 
-      const audioSessionId = String(body.audioSessionId || '').trim();
-      let inputAudioPath: string | undefined;
-      let storedAudioName: string | undefined;
-      let audioFileName: string | undefined;
-      let audioMime = 'audio/mpeg';
-
-      if (audioSessionId) {
-        const aSession = activeSessions.get(audioSessionId);
-        if (!aSession || aSession.kind !== 'ai_audio') {
-          res.status(400).json({ error: 'Please upload your chosen song/audio file first.' });
-          return;
-        }
-        if (!fs.existsSync(aSession.targetPath)) {
-          res.status(400).json({ error: 'Uploaded song file is missing.' });
-          return;
-        }
-        const aStat = fs.statSync(aSession.targetPath);
-        const aComplete = verifyUploadCompleteness(aSession.expectedSize, aStat.size);
-        if (!aComplete.ok) {
-          res.status(400).json({ error: aComplete.error });
-          return;
-        }
-        inputAudioPath = aSession.targetPath;
-        storedAudioName = aSession.storedName;
-        audioFileName = aSession.fileName;
-        audioMime = aSession.mimeType;
-        activeSessions.delete(audioSessionId);
-      } else if (manualCuts.length === 0) {
-        res.status(400).json({
-          error: 'Please upload your song or add clip cuts in the Clip Cutter.',
-        });
-        return;
-      }
-      saveUploadSessions();
-
-      const videoMeta = await probeMediaFile(inputVideoPath, videoFileName, videoMime);
-      const audioMeta =
-        inputAudioPath && audioFileName
-          ? await probeMediaFile(inputAudioPath, audioFileName, audioMime)
-          : undefined;
-
-      const jobId = `aifb-${crypto.randomUUID()}`;
-      const outputStoredName = `${jobId}-football-edit.mp4`;
+      const inputMeta = await probeMediaFile(inputVideoPath, videoFileName, videoMime);
+      const jobId = `tz-${crypto.randomUUID()}`;
+      const outputStoredName = `${jobId}-topaz.mp4`;
+      const previewStoredName = `${jobId}-preview.mp4`;
       const outputVideoPath = confinePath(AI_OUTPUT_DIR, outputStoredName);
+      const previewVideoPath = confinePath(AI_OUTPUT_DIR, previewStoredName);
 
       const storedJob: StoredAiJob = {
         id: jobId,
-        type: 'football_edit',
+        type: 'topaz_studio',
         userId,
-        status: manualCuts.length > 0 ? 'rendering_ffmpeg' : 'analyzing_ai',
+        status: 'rendering_ffmpeg',
         progressPct: 8,
-        stageLabel:
-          manualCuts.length > 0
-            ? 'Preparing direct Clip Cutter + AE render...'
-            : 'Sending video & song to Gemini AI for scene & beat recognition...',
+        stageLabel: `Initializing Topaz Engine (${settings.model})...`,
         createdAt: Date.now(),
-        editStyle: style,
-        editAspect: aspect,
+        topazSettings: settings,
         inputVideo: {
-          fileName: videoMeta.fileName,
-          mimeType: videoMeta.mimeType,
-          sizeBytes: videoMeta.sizeBytes,
-          width: videoMeta.width,
-          height: videoMeta.height,
-          fps: videoMeta.fps,
-          durationSec: videoMeta.durationSec,
-          bitRate: videoMeta.bitRate,
-          qualityLabel: videoMeta.qualityLabel,
+          fileName: inputMeta.fileName,
+          mimeType: inputMeta.mimeType,
+          sizeBytes: inputMeta.sizeBytes,
+          width: inputMeta.width,
+          height: inputMeta.height,
+          fps: inputMeta.fps,
+          durationSec: inputMeta.durationSec,
+          bitRate: inputMeta.bitRate,
+          qualityLabel: inputMeta.qualityLabel,
         },
-        inputAudio: audioMeta
-          ? {
-              fileName: audioMeta.fileName,
-              mimeType: audioMeta.mimeType,
-              sizeBytes: audioMeta.sizeBytes,
-              durationSec: audioMeta.durationSec,
-              bitRate: audioMeta.bitRate,
-              qualityLabel: 'Audio Track',
-            }
-          : undefined,
         inputVideoStoredName: storedVideoName,
         inputVideoFromPublic: videoFromPublic,
-        inputAudioStoredName: storedAudioName,
       };
 
       const aiJobs = loadAiJobs();
@@ -2624,26 +2507,13 @@ async function startServer() {
 
       void (async () => {
         try {
-          const result = await runAiFootballEditPipeline({
+          const result = await runTopazRealPipeline({
             inputVideoPath,
-            inputAudioPath,
             outputVideoPath,
-            videoMeta,
-            audioMeta,
-            style,
-            aspect,
-            aeSnapshotRaw,
-            beatTimes,
-            denoiseStrength,
-            sharpenPercent,
-            enableTransitions,
-            pureSnapshotOnly,
-            strictAeMode,
-            manualCuts: manualCuts.length > 0 ? manualCuts : undefined,
-            beatHints:
-              suggestedCuts.length > 0 || detectedBpm
-                ? { bpm: detectedBpm, suggestedCuts }
-                : undefined,
+            previewVideoPath,
+            inputMeta,
+            settings,
+            importedPresetName,
             onStage: (status, pct, label) => {
               const list = loadAiJobs();
               const item = list.find((j) => j.id === jobId);
@@ -2661,21 +2531,24 @@ async function startServer() {
           if (item) {
             item.status = 'completed';
             item.progressPct = 100;
-            item.stageLabel = 'AI Football Edit ready!';
+            item.stageLabel = `Topaz ${result.report.modelLabel} render complete.`;
             item.completedAt = Date.now();
-            item.footballPlan = result.plan;
+            item.topazReport = result.report;
             item.outputVideo = result.outputMeta;
             item.outputVideoStoredName = outputStoredName;
+            if (result.previewGenerated) {
+              item.previewVideoStoredName = previewStoredName;
+            }
             saveAiJobs(list);
           }
         } catch (err) {
-          const msg = err instanceof Error ? err.message : 'AI football edit failed.';
+          const msg = err instanceof Error ? err.message : 'Topaz processing failed.';
           const list = loadAiJobs();
           const item = list.find((j) => j.id === jobId);
           if (item) {
             item.status = 'failed';
             item.progressPct = 0;
-            item.stageLabel = 'AI football edit failed.';
+            item.stageLabel = 'Topaz processing failed.';
             item.error = msg;
             saveAiJobs(list);
           }
@@ -2683,7 +2556,7 @@ async function startServer() {
       })();
     } catch (err) {
       res.status(500).json({
-        error: err instanceof Error ? err.message : 'Could not start AI football edit.',
+        error: err instanceof Error ? err.message : 'Could not start Topaz Video AI processing.',
       });
     }
   });

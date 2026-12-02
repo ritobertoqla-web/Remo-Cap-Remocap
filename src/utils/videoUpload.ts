@@ -7,7 +7,7 @@ export interface VideoProbeResult {
   qualityLabel: string;
 }
 
-const DEFAULT_CHUNK_SIZE = 4 * 1024 * 1024; // 4 MB chunks for smooth, fast 8K transfers
+const DEFAULT_CHUNK_SIZE = 1536 * 1024; // 1.5 MB chunks for reliable mobile & cellular 8K transfers
 const MAX_CHUNK_ATTEMPTS = 5;
 const CHUNK_TIMEOUT_MS = 120_000;
 
@@ -99,10 +99,15 @@ async function uploadSingleChunkWithRetry(options: {
         headers.Authorization = `Bearer ${authToken}`;
       }
 
+      const payloadBytes =
+        typeof blob.arrayBuffer === 'function'
+          ? new Uint8Array(await blob.arrayBuffer())
+          : blob;
+
       const res = await fetch(endpoint, {
         method: 'PUT',
         headers,
-        body: blob,
+        body: payloadBytes,
         cache: 'no-store',
         signal: controller.signal,
       });
